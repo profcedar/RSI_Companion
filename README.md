@@ -1,7 +1,7 @@
 # RSI Companion
 
 A browser extension for [robertsspaceindustries.com](https://robertsspaceindustries.com)
-(Star Citizen). Supports Chrome, Edge and Firefox from a single Manifest V3 codebase.
+(Star Citizen). Supports Chrome, Edge, Firefox, and Safari-targeted builds from a single WXT codebase.
 
 ---
 
@@ -93,6 +93,7 @@ pnpm install
 
 pnpm dev                                       # Chrome/Edge dev profile
 pnpm --filter @rsi-companion/extension dev:firefox  # Firefox dev profile
+pnpm dev:safari                               # Safari-targeted dev build
 
 pnpm --filter @rsi-companion/shared test       # run shared-package tests
 ```
@@ -103,7 +104,35 @@ pnpm --filter @rsi-companion/shared test       # run shared-package tests
 pnpm --filter @rsi-companion/extension zip           # Chrome Web Store ZIP
 pnpm --filter @rsi-companion/extension zip:edge      # Edge Add-ons ZIP
 pnpm --filter @rsi-companion/extension zip:firefox   # AMO ZIP (+ sources)
+pnpm zip:safari                                      # Safari WebExtension ZIP
 ```
+
+## Safari local version
+
+WXT can build the Safari WebExtension bundle:
+
+```sh
+pnpm build:safari
+```
+
+The built extension files are written to:
+
+```text
+packages/extension/dist/safari-mv2/
+```
+
+Safari distribution still requires Apple's native app wrapper. On macOS with
+Xcode installed, generate an Xcode project from the Safari bundle with:
+
+```sh
+pnpm safari:xcode
+```
+
+The root script uses the local-test bundle identifier
+`com.abiezerfraga.rsi-companion-safari` and prepares the generated project for
+ad-hoc macOS signing. For App Store/TestFlight distribution, change that
+identifier in `package.json` to one you control and configure an Apple
+Developer team in Xcode.
 
 ## Privacy
 

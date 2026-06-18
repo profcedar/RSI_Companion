@@ -81,6 +81,15 @@ export default defineConfig({
       'packages/backend/**',
     ],
   },
+  hooks: {
+    'build:manifestGenerated': (wxt, manifest) => {
+      // Safari's converter accepts a regular WebExtension manifest; keep the
+      // generated Safari bundle free of Firefox-only store metadata.
+      if (wxt.config.browser === 'safari') {
+        delete manifest.browser_specific_settings;
+      }
+    },
+  },
   vite: () => ({
     plugins: [tailwindcss()],
     // Strip "legal comments" (license banners) during minification.

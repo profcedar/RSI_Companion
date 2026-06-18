@@ -85,21 +85,13 @@
   const tabP = persistedState<Tab>('spectrum:tab', 'devtracker', isTab);
 
   // Snapshot of the DevTracker unread counter at module mount, BEFORE
-  // any markSeen() calls below clear it. Drives the NEW chip on top-N
-  // entries in the DevTracker tab, same pattern Comm-Link and Patch
-  // Notes use. Reading the reactive notify state once at script init
-  // captures it as a plain number; subsequent markSeen() calls update
-  // notifyState.state.counts.devtracker but don't re-read this const.
-  // Behaviour for users who land on Spectrum mid-session:
-  //   - first mount: snapshot = N → markSeen('devtracker') zeroes
-  //     notify state → top N cards show NEW chip until module unmount.
-  //   - second mount within same popup session: snapshot = 0 (already
-  //     cleared) → no NEW chips, which is correct.
-  //   - new posts arrive while popup is open: notify state
-  //     updates live, but the snapshot stays — we don't surprise the
-  //     user with a fresh batch of chips mid-browsing. They land on the
-  //     next mount.
+  // Snapshot of the DevTracker unread counter at module mount. Drives the NEW
+  // chip on top-N entries in the DevTracker tab, same pattern Comm-Link and
+  // Patch Notes use. Item clicks decrement the stored count individually; this
+  // snapshot stays fixed so chips don't reshuffle while the user is browsing.
   const unreadDevTrackerAtOpen = notifyState.state.counts.devtracker;
+  let devTrackerReadThisSession = $state(new Set<string>());
+  let devTrackerUnreadIds = $state<Set<string> | null>(null);
 
   // Forums-tab navigation state. Three persisted keys:
   //   communityId — which community's forums we're browsing (1 = SC).
@@ -424,17 +416,25 @@
 
   let query = $state('');
 
+  function markModuleSignedIn(value: boolean) {
+    // Safari can prove the browser session via the shared auth store while
+    // token-only Spectrum calls still report signedIn=false because the
+    // Rsi-Token cookie is not exposed to extensions. In that case, keep the
+    // global authenticated state authoritative for the sign-in gate.
+    if (value || authState.signedIn !== true) signedIn = value;
+  }
+
   async function loadThreads(force = false) {
     threadsLoading = true;
     threadsError = null;
     try {
       const res = await sendRsiMessage({ type: 'spectrum.threads', force });
       threads = res.threads;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       threadsFromCache = res.fromCache;
     } catch (e) {
       threadsError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       threadsLoading = false;
     }
@@ -446,12 +446,12 @@
     try {
       const res = await sendRsiMessage({ type: 'spectrum.trending', force });
       trending = res.threads;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       trendingFromCache = res.fromCache;
       trendingLoaded = true;
     } catch (e) {
       trendingError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       trendingLoading = false;
     }
@@ -463,11 +463,11 @@
     try {
       const res = await sendRsiMessage({ type: 'spectrum.notifications', force });
       notifs = res.notifications;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       notifsLoaded = true;
     } catch (e) {
       notifsError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       notifsLoading = false;
     }
@@ -479,12 +479,12 @@
     try {
       const res = await sendRsiMessage({ type: 'spectrum.lobbies', force });
       lobbies = res.lobbies;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       lobbiesFromCache = res.fromCache;
       lobbiesLoaded = true;
     } catch (e) {
       lobbiesError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       lobbiesLoading = false;
     }
@@ -496,12 +496,12 @@
     try {
       const res = await sendRsiMessage({ type: 'spectrum.bookmarks', force });
       bookmarks = res.bookmarks;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       bookmarksFromCache = res.fromCache;
       bookmarksLoaded = true;
     } catch (e) {
       bookmarksError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       bookmarksLoading = false;
     }
@@ -600,11 +600,11 @@
     try {
       const res = await sendRsiMessage({ type: 'spectrum.communities', force });
       communities = res.communities;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       communitiesLoaded = true;
     } catch (e) {
       communitiesError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       communitiesLoading = false;
     }
@@ -621,13 +621,13 @@
       if (forumCommunityP.value !== communityId) return;
       forumGroups = res.groups;
       forumGroupsForCommunity = communityId;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       forumGroupsFromCache = res.fromCache;
       forumGroupsLoaded = true;
     } catch (e) {
       if (forumCommunityP.value !== communityId) return;
       forumGroupsError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       if (forumCommunityP.value === communityId) forumGroupsLoading = false;
     }
@@ -651,12 +651,12 @@
       if (forumChannelP.value !== channelId || forumCommunityP.value !== communityId) return;
       forumThreads = res.threads;
       forumThreadsForChannel = channelId;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       forumThreadsFromCache = res.fromCache;
     } catch (e) {
       if (forumChannelP.value !== channelId || forumCommunityP.value !== communityId) return;
       forumThreadsError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       if (forumChannelP.value === channelId && forumCommunityP.value === communityId) {
         forumThreadsLoading = false;
@@ -673,18 +673,25 @@
       if (dmLobbyP.value !== lobbyId) return;
       lobbyMessages = res.messages;
       lobbyMessagesForLobby = lobbyId;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       lobbyMessagesFromCache = res.fromCache;
     } catch (e) {
       if (dmLobbyP.value !== lobbyId) return;
       lobbyMessagesError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       if (dmLobbyP.value === lobbyId) lobbyMessagesLoading = false;
     }
   }
 
+  function lobbyNotifyId(l: Lobby): string {
+    return `dm-${l.id}-${l.lastMessageAt}`;
+  }
+
   function selectLobby(l: Lobby) {
+    if (l.newMessages > 0) {
+      void notifyState.markItemSeen('spectrum', lobbyNotifyId(l));
+    }
     dmLobbyP.value = l.id;
     lobbyMessages = [];
     lobbyMessagesForLobby = null;
@@ -734,18 +741,23 @@
     threadDetailLoading = true;
     threadDetailError = null;
     try {
-      const res = await sendRsiMessage({ type: 'spectrum.threadDetail', slug, force });
+      const res = await sendRsiMessage({
+        type: 'spectrum.threadDetail',
+        slug,
+        channelId: forumChannelP.value ?? undefined,
+        force,
+      });
       // Stale-response guard: if user navigated away while in flight,
       // don't overwrite their view.
       if (forumThreadP.value !== slug) return;
       threadDetail = res.thread;
       threadDetailForSlug = slug;
-      signedIn = res.signedIn;
+      markModuleSignedIn(res.signedIn);
       threadDetailFromCache = res.fromCache;
     } catch (e) {
       if (forumThreadP.value !== slug) return;
       threadDetailError = errorMessage(e);
-      if (extractSignedIn(e) === false) signedIn = false;
+      if (extractSignedIn(e) === false) markModuleSignedIn(false);
     } finally {
       if (forumThreadP.value === slug) threadDetailLoading = false;
     }
@@ -761,6 +773,15 @@
     // Lazy-load bookmarks if we don't have them yet — drives the
     // toggle button's "is this bookmarked" state in the thread header.
     if (!bookmarksLoaded) loadBookmarks();
+  }
+
+  async function loadDevTrackerUnreadIds() {
+    try {
+      const res = await sendRsiMessage({ type: 'notify.unreadIds', module: 'devtracker' });
+      devTrackerUnreadIds = new Set(res.ids);
+    } catch {
+      devTrackerUnreadIds = null;
+    }
   }
 
   /** Navigate to a thread from anywhere (DevTracker / Trending /
@@ -779,6 +800,27 @@
     if (!communitiesLoaded) loadCommunities();
     if (!forumGroupsLoaded || forumGroupsForCommunity !== commId) loadForumGroups();
     selectThread(t);
+  }
+
+  function markDevTrackerThreadSeen(t: Thread) {
+    if (!devTrackerReadThisSession.has(t.url)) {
+      devTrackerReadThisSession = new Set([...devTrackerReadThisSession, t.url]);
+    }
+    if (devTrackerUnreadIds?.has(t.url)) {
+      const next = new Set(devTrackerUnreadIds);
+      next.delete(t.url);
+      devTrackerUnreadIds = next;
+    }
+    void notifyState.markItemSeen('devtracker', t.url);
+  }
+
+  function markAllDevTrackerSeen() {
+    devTrackerReadThisSession = new Set([
+      ...devTrackerReadThisSession,
+      ...threads.map((t) => t.url),
+    ]);
+    devTrackerUnreadIds = new Set();
+    void notifyState.markSeen('devtracker');
   }
 
   /** Parse a Spectrum URL (e.g. a bookmark href, notification link, or
@@ -1376,15 +1418,6 @@
     if (next === 'notifications') {
       void notifyState.markSeen('spectrum');
     }
-    // DevTracker has a separate counter from the rest of Spectrum —
-    // clear it whenever the user switches into the tab so the toolbar
-    // badge (when opted in via Settings → Toolbar badge) zeroes
-    // straight away. The NEW chip stays on the cards visible during
-    // this session because `unreadDevTrackerAtOpen` was snapshotted
-    // before this call.
-    if (next === 'devtracker') {
-      void notifyState.markSeen('devtracker');
-    }
     if (next === 'notifications' && !notifsLoaded) {
       loadNotifications();
     } else if (next === 'trending' && !trendingLoaded) {
@@ -1541,8 +1574,10 @@
   let kicked = false;
   $effect(() => {
     if (authState.signedIn === true && !kicked) {
+      signedIn = true;
       kicked = true;
       void loadThreads();
+      void loadDevTrackerUnreadIds();
       // Also pre-warm notifications so the unread badge on the Notifications
       // tab appears without requiring the user to click into the tab first.
       // v2 used to do a full "refresh all modules" on startup — this is the
@@ -1565,16 +1600,12 @@
         if (forumChannelP.value != null) void loadForumThreads(forumChannelP.value);
         if (forumThreadP.value != null) void loadThreadDetail(forumThreadP.value);
       }
-      void notifyState.markSeen('spectrum');
-      // DevTracker has its own counter (separate poll source) — clear
-      // it only when the user actually lands on the devtracker tab.
-      // If the user persisted a different sub-tab (DMs / Notifications
-      // / Forums / Trending / Bookmarks), leave the devtracker counter
-      // intact so the NEW chip + the toolbar-badge contribution
-      // (when opted-in) survive until they actually open DevTracker.
-      if (tabP.value === 'devtracker') {
-        void notifyState.markSeen('devtracker');
-      }
+      // Do not mark Spectrum/DevTracker read just because the module rendered.
+      // Safari can calculate unread during this same popup open, and clearing
+      // here hides the badge before the user can see it. The explicit check
+      // buttons and notification sub-tab still clear on intent.
+    } else if (authState.signedIn === true) {
+      signedIn = true;
     } else if (authState.signedIn === false) {
       signedIn = false;
       threadsLoading = false;
@@ -1636,8 +1667,9 @@
         <button
           type="button"
           class="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-          onclick={() => notifyState.markSeen('spectrum')}
+          onclick={markAllDevTrackerSeen}
           title="Mark highlighted threads as read"
+          aria-label="Mark highlighted threads as read"
         >
           <CheckCheck class="size-3.5" />
         </button>
@@ -1655,7 +1687,7 @@
     {/snippet}
   </ModuleHeader>
 
-  {#if authState.signedIn === true && signedIn !== false}
+  {#if authState.signedIn === true}
     <div class="flex overflow-x-auto border-b border-slate-800 bg-slate-950/20 px-3 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {#each Object.entries(TAB_META) as [key, meta] (key)}
         {@const tabKey = key as Tab}
@@ -1852,9 +1884,15 @@
           class={cls}
           style="border-left: 3px solid {leftStripe}; {cardStyle}"
           onclick={(e) => {
+            if (tab === 'devtracker') markDevTrackerThreadSeen(t);
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
             e.preventDefault();
             navigateToThread(t);
+          }}
+          onauxclick={(e) => {
+            if (tab === 'devtracker' && e.button === 1) {
+              markDevTrackerThreadSeen(t);
+            }
           }}
         >
           {@render threadCardBody(t, stripe, showNewChip)}
@@ -2103,13 +2141,23 @@
             // plain click navigates in-app, modified click opens a new
             // browser tab. Both should clear the unread dot.
             void markNotifRead(n);
+            if (n.type !== 'private-new-message') {
+              void notifyState.markItemSeen('spectrum', `notif-${n.id}`);
+            }
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
             // Try in-app navigation; fall back to default browser
             // open for citizen pages, support tickets, friend requests,
             // and anything else navigateToSpectrumUrl doesn't recognize.
             if (navigateToSpectrumUrl(href)) e.preventDefault();
           }}
-          onauxclick={(e) => { if (e.button === 1) markNotifRead(n); }}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              markNotifRead(n);
+              if (n.type !== 'private-new-message') {
+                void notifyState.markItemSeen('spectrum', `notif-${n.id}`);
+              }
+            }
+          }}
         >
           {@render avatar(avatarUrl(n.authorAvatar), n.authorDisplayName, n.authorNickname, 'size-9')}
           <div class="min-w-0 flex-1">
@@ -2960,7 +3008,7 @@
   {/snippet}
 
   <div class="flex-1 overflow-y-auto p-2">
-    {#if authState.signedIn === false || signedIn === false}
+    {#if authState.signedIn === false || (authState.signedIn !== true && signedIn === false)}
       <SignInPrompt label="Spectrum" />
     {:else if authState.signedIn === null}
       {@render centerSpinner()}
@@ -2994,7 +3042,10 @@
             {@render threadCard(
               t,
               undefined,
-              tab === 'devtracker' && !query.trim() && i < unreadDevTrackerAtOpen,
+              tab === 'devtracker' &&
+                !query.trim() &&
+                (devTrackerUnreadIds ? devTrackerUnreadIds.has(t.url) : i < unreadDevTrackerAtOpen) &&
+                !devTrackerReadThisSession.has(t.url),
             )}
           {/each}
         </ul>

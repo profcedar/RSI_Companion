@@ -17,43 +17,55 @@
   } from './lib/state.svelte';
   import { notifyState } from './lib/notify.svelte';
   import { focusTrap } from './lib/focus-trap';
+  import BuyBack from './lib/modules/BuyBack.svelte';
+  import ComingSoon from './lib/modules/ComingSoon.svelte';
+  import CommLink from './lib/modules/CommLink.svelte';
+  import CommunityHub from './lib/modules/CommunityHub.svelte';
+  import Contacts from './lib/modules/Contacts.svelte';
+  import Dashboard from './lib/modules/Dashboard.svelte';
+  import Galactapedia from './lib/modules/Galactapedia.svelte';
+  import Hangar from './lib/modules/Hangar.svelte';
+  import MyOrganizations from './lib/modules/MyOrganizations.svelte';
+  import OrgBrowser from './lib/modules/OrgBrowser.svelte';
+  import PatchNotes from './lib/modules/PatchNotes.svelte';
+  import PledgeStore from './lib/modules/PledgeStore.svelte';
+  import ProgressTracker from './lib/modules/ProgressTracker.svelte';
+  import ReleaseNotes from './lib/modules/ReleaseNotes.svelte';
+  import Roadmap from './lib/modules/Roadmap.svelte';
+  import Settings from './lib/modules/Settings.svelte';
+  import Ships from './lib/modules/Ships.svelte';
+  import Spectrum from './lib/modules/Spectrum.svelte';
+  import Support from './lib/modules/Support.svelte';
 
-  // Lazy-load each module so the initial popup bundle only parses the code
-  // the user actually sees. The sidebar has 13 modules — eager-importing them
-  // all meant every popup open parsed a few hundred KB of Svelte components
-  // (Galactapedia + CommunityHub + Spectrum alone carry most of that weight),
-  // even for users who only ever open Comm-Link.
-  //
-  // Vite splits each dynamic import into its own chunk. The chunk is cached
-  // by the browser after first load, so switching back to a module is instant
-  // from the second visit onward.
   type ModuleLoader = () => Promise<{ default: Component<any> }>;
+  const resolved = (component: Component<any>) => () => Promise.resolve({ default: component });
 
   const moduleLoaders: Partial<Record<ModuleId, ModuleLoader>> = {
-    roadmap: () => import('./lib/modules/Roadmap.svelte'),
-    'progress-tracker': () => import('./lib/modules/ProgressTracker.svelte'),
-    dashboard: () => import('./lib/modules/Dashboard.svelte'),
-    'comm-link': () => import('./lib/modules/CommLink.svelte'),
-    'patch-notes': () => import('./lib/modules/PatchNotes.svelte'),
-    ships: () => import('./lib/modules/Ships.svelte'),
-    hangar: () => import('./lib/modules/Hangar.svelte'),
-    'buy-back': () => import('./lib/modules/BuyBack.svelte'),
-    'pledge-store': () => import('./lib/modules/PledgeStore.svelte'),
-    contacts: () => import('./lib/modules/Contacts.svelte'),
-    organizations: () => import('./lib/modules/MyOrganizations.svelte'),
-    'org-browser': () => import('./lib/modules/OrgBrowser.svelte'),
-    spectrum: () => import('./lib/modules/Spectrum.svelte'),
-    'community-hub': () => import('./lib/modules/CommunityHub.svelte'),
-    galactapedia: () => import('./lib/modules/Galactapedia.svelte'),
-    support: () => import('./lib/modules/Support.svelte'),
-    settings: () => import('./lib/modules/Settings.svelte'),
+    roadmap: resolved(Roadmap),
+    'progress-tracker': resolved(ProgressTracker),
+    dashboard: resolved(Dashboard),
+    'comm-link': resolved(CommLink),
+    'patch-notes': resolved(PatchNotes),
+    ships: resolved(Ships),
+    hangar: resolved(Hangar),
+    'buy-back': resolved(BuyBack),
+    'pledge-store': resolved(PledgeStore),
+    contacts: resolved(Contacts),
+    organizations: resolved(MyOrganizations),
+    'org-browser': resolved(OrgBrowser),
+    spectrum: resolved(Spectrum),
+    'community-hub': resolved(CommunityHub),
+    galactapedia: resolved(Galactapedia),
+    support: resolved(Support),
+    settings: resolved(Settings),
   };
-  const comingSoonLoader: ModuleLoader = () => import('./lib/modules/ComingSoon.svelte');
-  const releaseNotesLoader: ModuleLoader = () => import('./lib/modules/ReleaseNotes.svelte');
+  const comingSoonLoader: ModuleLoader = resolved(ComingSoon);
+  const releaseNotesLoader: ModuleLoader = resolved(ReleaseNotes);
 
-  // Memoize the Promise per module so switching away and back doesn't re-fire
-  // the dynamic import (the browser would cache the chunk, but a new Promise
-  // still resets the {#await} block — we'd flash the spinner for no reason).
+  // Memoize the Promise per module so switching away and back doesn't reset
+  // the {#await} block and flash the spinner for no reason. Earlier builds
+  // used dynamic imports here; Safari's converted extension wrapper can fail
+  // to import module chunks, so the modules are statically bundled instead.
   const moduleCache = new Map<string, Promise<{ default: Component<any> }>>();
   function loadModule(id: ModuleId): Promise<{ default: Component<any> }> {
     const cached = moduleCache.get(id);

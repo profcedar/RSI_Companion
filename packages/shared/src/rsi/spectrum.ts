@@ -163,7 +163,10 @@ export async function fetchSpectrumForumGroups(
   communityId: number = 1,
 ): Promise<SpectrumForumGroup[]> {
   const data = await identifyFull();
-  if (!data) throw new RsiNotAuthenticatedError();
+  if (!data) {
+    if (communityId === 1) return fetchPublicSpectrumForumGroups();
+    throw new RsiNotAuthenticatedError();
+  }
   const community = (data.communities ?? []).find((c) => c.id === communityId);
   if (!community) {
     // Either the user isn't actually a member, or this org's structure
@@ -279,7 +282,10 @@ const CommunityListResponse = z.object({
 
 /** List the user's joined Spectrum communities (SC + every org they
  *  belong to). Drives the community switcher on the Forums tab. */
-export async function fetchSpectrumCommunities(token: string): Promise<SpectrumCommunity[]> {
+export async function fetchSpectrumCommunities(token: string | null): Promise<SpectrumCommunity[]> {
+  if (!token) {
+    return [{ id: 1, slug: 'SC', name: 'Star Citizen', type: 'official', avatar: '', banner: '' }];
+  }
   const response = await fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/v2/community/list`, {
     method: 'POST',
     credentials: 'include',
@@ -353,6 +359,66 @@ const V2ForumChannelListResponse = z.object({
   code: z.string().nullable().optional(),
   data: z.array(RawV2Channel).nullable().optional(),
 });
+
+async function fetchPublicSpectrumForumGroups(): Promise<SpectrumForumGroup[]> {
+  const body = JSON.stringify({ community_id: '1' });
+  const headers = { 'Content-Type': 'application/json' };
+  const [groupsR, channelsR] = await Promise.all([
+    fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/v2/forum/channel/group/list`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body,
+    }),
+    fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/v2/forum/channel/list`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body,
+    }),
+  ]);
+  assertRsiOk(groupsR, 'v2/forum/channel/group/list');
+  assertRsiOk(channelsR, 'v2/forum/channel/list');
+
+  const rawG = (await groupsR.json()) as unknown;
+  const parsedG = V2ForumChannelGroupListResponse.safeParse(rawG);
+  if (!parsedG.success || parsedG.data.success !== 1) return [];
+
+  const rawC = (await channelsR.json()) as unknown;
+  const parsedC = V2ForumChannelListResponse.safeParse(rawC);
+  if (!parsedC.success || parsedC.data.success !== 1) return [];
+
+  const channelsByGroup = new Map<number, z.infer<typeof RawV2Channel>[]>();
+  for (const ch of parsedC.data.data ?? []) {
+    const raw = ch as unknown as { groupId?: number; group_id?: number };
+    const groupId = Number(raw.groupId ?? raw.group_id ?? 0);
+    const arr = channelsByGroup.get(groupId) ?? [];
+    arr.push(ch);
+    channelsByGroup.set(groupId, arr);
+  }
+
+  return (parsedG.data.data ?? []).map((g) => ({
+    id: g.id,
+    name: g.name,
+    channels: (channelsByGroup.get(g.id) ?? []).map((ch) => {
+      const raw = ch as unknown as { threadCount?: number; threads_count?: number };
+      return {
+        id: ch.id,
+        name: ch.name,
+        slug: ch.slug,
+        color: ch.color,
+        communitySlug: 'SC',
+        description: ch.description,
+        threadsCount: Number(raw.threadCount ?? raw.threads_count ?? 0),
+        groupId: g.id,
+        groupName: g.name,
+        notificationSubscription:
+          (ch as unknown as { notification_subscription?: string }).notification_subscription ??
+          'disabled',
+      };
+    }),
+  }));
+}
 
 /** Forum channel groups for an arbitrary community (orgs or SC). For
  *  the SC community (id=1) the caller should prefer
@@ -448,7 +514,7 @@ export async function fetchSpectrumOrgForumGroups(
  *  function works the same for SC channels and org-community
  *  channels alike. */
 export async function fetchSpectrumForumChannelThreads(
-  token: string,
+  token: string | null,
   channel: SpectrumChannel,
   options: FetchChannelThreadsOptions = {},
 ): Promise<SpectrumThread[]> {
@@ -472,7 +538,7 @@ export interface FetchChannelThreadsOptions {
 }
 
 export async function fetchChannelThreads(
-  token: string,
+  token: string | null,
   channel: SpectrumChannel,
   options: FetchChannelThreadsOptions = {},
 ): Promise<SpectrumThread[]> {
@@ -482,11 +548,13 @@ export async function fetchChannelThreads(
   const response = await fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/forum/channel/threads`, {
     method: 'POST',
     credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-rsi-token': token,
-      'x-tavern-id': token,
-    },
+    headers: token
+      ? {
+          'Content-Type': 'application/json',
+          'x-rsi-token': token,
+          'x-tavern-id': token,
+        }
+      : { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       channel_id: String(channel.id),
       page: 1,
@@ -598,27 +666,29 @@ function parseRelativeTimeAgo(s: string, now: number = Date.now()): number {
 }
 
 export async function fetchDevTrackerPosts(): Promise<SpectrumThread[]> {
-  const data = await identifyFull();
-  if (!data) throw new RsiNotAuthenticatedError();
-  const community = (data.communities ?? []).find((c) => c.id === 1);
-  if (!community) return [];
-
   // Build a channel-id → SpectrumChannel map so each scraped entry can
-  // pick up the channel's slug + colour from identify (the HTML only
-  // exposes the human "category" text). Channels not in identify (rare
-  // — e.g. an org-only channel CIG happens to post in) fall back to a
-  // neutral grey stripe with the category text as the visible name.
+  // pick up the channel's slug + colour from identify when available
+  // (the HTML only exposes the human "category" text). Safari may not
+  // expose the Rsi-Token cookie to the extension, so identify can fail
+  // even though /community/devtracker itself is public. Treat identify
+  // as optional enrichment; never block the public DevTracker feed on it.
   const channelById = new Map<number, SpectrumChannel>();
-  for (const group of community.forum_channel_groups) {
-    for (const ch of group.channels) {
-      channelById.set(ch.id, {
-        id: ch.id,
-        name: ch.name,
-        color: ch.color,
-        slug: ch.slug,
-        communitySlug: community.slug,
-      });
+  try {
+    const data = await identifyFull();
+    const community = (data?.communities ?? []).find((c) => c.id === 1);
+    for (const group of community?.forum_channel_groups ?? []) {
+      for (const ch of group.channels) {
+        channelById.set(ch.id, {
+          id: ch.id,
+          name: ch.name,
+          color: ch.color,
+          slug: ch.slug,
+          communitySlug: community?.slug ?? 'SC',
+        });
+      }
     }
+  } catch {
+    // Optional enrichment only.
   }
 
   const response = await fetchWithTimeout(`${RSI_BASE_URL}/en/community/devtracker`, {
@@ -698,10 +768,21 @@ export async function fetchDevTrackerPosts(): Promise<SpectrumThread[]> {
 // "Trending" = the same channels Activity covers, but we drop the CIG-highlight
 // filter so community-driven hot threads surface. Server-side `sort=trending`
 // returns empty for most channels, so we use `sort=hot` which always populates.
-export async function fetchTrendingThreads(token: string): Promise<SpectrumThread[]> {
+export async function fetchTrendingThreads(token: string | null): Promise<SpectrumThread[]> {
   const data = await identifyFull();
-  if (!data) throw new RsiNotAuthenticatedError();
-  const channels = extractSpectrumChannels(data);
+  const channels = data
+    ? extractSpectrumChannels(data)
+    : (await fetchPublicSpectrumForumGroups())
+        .filter((g) => g.id === 1 || g.id === 2)
+        .flatMap((g) =>
+          g.channels.map((ch) => ({
+            id: ch.id,
+            name: ch.name,
+            color: ch.color,
+            slug: ch.slug,
+            communitySlug: ch.communitySlug,
+          })),
+        );
   const results = await Promise.all(
     channels.map((ch) =>
       fetchChannelThreads(token, ch, { sort: 'hot', highlightedOnly: false }),
@@ -1185,16 +1266,25 @@ function normalizeThreadMember(m: z.infer<typeof RawThreadMember> | null | undef
 }
 
 export async function fetchSpectrumThreadDetail(
-  token: string,
+  token: string | null,
   slug: string,
-  options: { sort?: 'votes' | 'time_created' } = {},
+  options: { sort?: 'votes' | 'time_created'; channelId?: number } = {},
 ): Promise<SpectrumThreadDetail | null> {
   const sort = options.sort ?? 'votes';
-  const response = await spectrumPost(token, '/api/spectrum/forum/thread/nested', {
+  const body: Record<string, unknown> = {
     slug,
     sort,
     target_reply_id: null,
-  });
+  };
+  if (options.channelId != null) body.channel_id = String(options.channelId);
+  const response = token
+    ? await spectrumPost(token, '/api/spectrum/forum/thread/nested', body)
+    : await fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/forum/thread/nested`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
   assertRsiOk(response, 'forum/thread/nested');
   const raw = (await response.json()) as unknown;
   const parsed = ThreadDetailResponse.safeParse(raw);

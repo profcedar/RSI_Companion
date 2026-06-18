@@ -71,6 +71,20 @@ function createNotifyState() {
     }
   }
 
+  async function markItemSeen(module: Notify.NotifyModule, id: string): Promise<void> {
+    if (state.counts[module] === 0) return;
+    state = {
+      ...state,
+      counts: { ...state.counts, [module]: Math.max(0, state.counts[module] - 1) },
+    };
+    try {
+      const next = await sendRsiMessage({ type: 'notify.markItemSeen', module, id });
+      state = next;
+    } catch (e) {
+      log.warn('notify', `markItemSeen(${module}, ${id}) failed`, e);
+    }
+  }
+
   async function pollNow(): Promise<void> {
     try {
       const next = await sendRsiMessage({ type: 'notify.poll' });
@@ -87,6 +101,7 @@ function createNotifyState() {
     init,
     refresh,
     markSeen,
+    markItemSeen,
     pollNow,
   };
 }

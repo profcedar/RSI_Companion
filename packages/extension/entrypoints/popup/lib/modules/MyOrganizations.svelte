@@ -297,7 +297,7 @@
     {/snippet}
   </ModuleHeader>
 
-  {#if authState.signedIn === true && signedIn !== false}
+  {#if authState.signedIn === true}
     <div class="flex border-b border-slate-800 bg-slate-950/20 px-3 text-xs">
       <button
         type="button"
@@ -352,7 +352,7 @@
   {/if}
 
   <div class="flex-1 overflow-y-auto p-3">
-    {#if authState.signedIn === false || signedIn === false}
+    {#if authState.signedIn === false || (authState.signedIn !== true && signedIn === false)}
       <SignInPrompt label="Organizations" />
     {:else if authState.signedIn === null}
       <div class="flex h-full items-center justify-center text-slate-500">

@@ -57,11 +57,13 @@
     POPUP_SIZE_LIMITS,
     ratePromptState,
     settingsState,
+    authState,
     type ModuleId,
     type SettingsTabId,
   } from '../state.svelte';
   import { errorMessage } from '../error';
   import { persistedState } from '../persist.svelte';
+  import { notifyState } from '../notify.svelte';
 
   // Display labels + an italic note for each badge-modules picker
   // entry. The module key set is BADGE_MODULES_ALL from notify.ts;
@@ -340,6 +342,7 @@
     signedIn: boolean;
     handle: string | null;
     rsiTokenPresent: boolean;
+    safariSessionPresent: boolean;
     csrfTokenPresent: boolean;
     ccuSessionPrimed: boolean;
   };
@@ -352,6 +355,7 @@
     sessionError = null;
     try {
       sessionStatus = await sendRsiMessage({ type: 'settings.sessionStatus' });
+      authState.markSignedIn(sessionStatus.signedIn);
     } catch (e) {
       sessionError = errorMessage(e);
     } finally {
@@ -362,7 +366,7 @@
   async function forceIdentityRefresh() {
     sessionLoading = true;
     try {
-      await sendRsiMessage({ type: 'auth.identity', force: true });
+      await authState.refresh(true);
       await loadSessionStatus();
     } catch (e) {
       sessionError = errorMessage(e);
@@ -501,6 +505,7 @@
       lines.push(`signed-in: ${sessionStatus.signedIn}`);
       lines.push(`handle: ${sessionStatus.handle ?? '—'}`);
       lines.push(`rsi-token: ${sessionStatus.rsiTokenPresent}`);
+      lines.push(`safari-session: ${sessionStatus.safariSessionPresent}`);
       lines.push(`csrf-token: ${sessionStatus.csrfTokenPresent}`);
       lines.push(`ccu-session: ${sessionStatus.ccuSessionPrimed}`);
       lines.push('');
@@ -578,6 +583,16 @@
   const ZOOM_MAX = 5;
 
   let currentZoom = $state(1);
+  let zoomApiSupported = $state(true);
+
+  type ZoomTabsApi = Pick<typeof chrome.tabs, 'getCurrent'> &
+    Partial<Pick<typeof chrome.tabs, 'getZoom' | 'setZoom' | 'onZoomChange'>>;
+
+  function getZoomTabsApi(): ZoomTabsApi | null {
+    const tabs = chrome.tabs as ZoomTabsApi | undefined;
+    if (!tabs?.getCurrent || !tabs.getZoom || !tabs.setZoom) return null;
+    return tabs;
+  }
 
   // chrome.tabs.* used to need a per-call wrapper here on Firefox MV2
   // (chrome.tabs.getCurrent/getZoom/setZoom returned undefined
@@ -590,10 +605,16 @@
 
   async function readZoom(): Promise<void> {
     if (!isTabMode) return;
+    const tabs = getZoomTabsApi();
+    if (!tabs?.getZoom) {
+      zoomApiSupported = false;
+      return;
+    }
+    zoomApiSupported = true;
     try {
-      const tab = await chrome.tabs.getCurrent();
+      const tab = await tabs.getCurrent();
       if (!tab?.id) return;
-      currentZoom = await chrome.tabs.getZoom(tab.id);
+      currentZoom = await tabs.getZoom(tab.id);
     } catch (e) {
       log.warn('settings', 'tabs.getZoom failed', e);
     }
@@ -601,11 +622,17 @@
 
   async function applyZoom(factor: number): Promise<void> {
     if (!isTabMode) return;
+    const tabs = getZoomTabsApi();
+    if (!tabs?.setZoom) {
+      zoomApiSupported = false;
+      return;
+    }
+    zoomApiSupported = true;
     try {
-      const tab = await chrome.tabs.getCurrent();
+      const tab = await tabs.getCurrent();
       if (!tab?.id) return;
       const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, factor));
-      await chrome.tabs.setZoom(tab.id, clamped);
+      await tabs.setZoom(tab.id, clamped);
       currentZoom = clamped;
     } catch (e) {
       log.warn('settings', 'tabs.setZoom failed', e);
@@ -627,15 +654,21 @@
   // open (rather than only updating after a manual button click).
   $effect(() => {
     if (!isTabMode) return;
+    const tabs = getZoomTabsApi();
+    if (!tabs?.onZoomChange) {
+      zoomApiSupported = false;
+      return;
+    }
+    zoomApiSupported = true;
     void readZoom();
     const onZoomChange = (info: chrome.tabs.OnZoomChangeInfo) => {
       void (async () => {
-        const tab = await chrome.tabs.getCurrent();
+        const tab = await tabs.getCurrent();
         if (tab?.id === info.tabId) currentZoom = info.newZoomFactor;
       })();
     };
-    chrome.tabs.onZoomChange.addListener(onZoomChange);
-    return () => chrome.tabs.onZoomChange.removeListener(onZoomChange);
+    tabs.onZoomChange.addListener(onZoomChange);
+    return () => tabs.onZoomChange?.removeListener(onZoomChange);
   });
 
   function openInTab(): void {
@@ -1008,6 +1041,7 @@
           {@const rows = [
             { label: 'Signed in', lazy: false, ok: sessionStatus.signedIn, extra: sessionStatus.handle ?? '' },
             { label: 'Rsi-Token cookie', lazy: false, ok: sessionStatus.rsiTokenPresent, extra: '' },
+            { label: 'Safari session cached', lazy: false, ok: sessionStatus.safariSessionPresent, extra: '' },
             { label: 'CSRF token cached', lazy: true, ok: sessionStatus.csrfTokenPresent, extra: '' },
             { label: 'CCU session primed', lazy: true, ok: sessionStatus.ccuSessionPrimed, extra: '' },
           ]}
@@ -1275,7 +1309,7 @@
           <ZoomIn class="size-4 text-sky-400" />
           <h2 class="text-sm font-semibold text-slate-100">UI scale</h2>
         </header>
-        {#if isTabMode}
+        {#if isTabMode && zoomApiSupported}
           <p class="mb-2 text-[11px] text-slate-400">
             Adjusts the tab-mode zoom level — same effect as
             <kbd class="rounded bg-slate-950/60 px-1 py-0.5 font-mono text-[10px] ring-1 ring-inset ring-slate-700">Ctrl</kbd>
@@ -1319,6 +1353,12 @@
               Reset
             </button>
           </div>
+        {:else if isTabMode}
+          <p class="text-[11px] leading-relaxed text-slate-400">
+            UI scaling is not exposed by this browser. Use the browser's
+            built-in page zoom controls if they are available for extension
+            tabs.
+          </p>
         {:else}
           <p class="text-[11px] leading-relaxed text-slate-400">
             UI scaling is only available in tab mode — browsers don't
@@ -1458,6 +1498,22 @@
         <dl class="mb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[11px]">
           <dt class="text-slate-500">Version</dt>
           <dd class="font-mono text-slate-300">{version}</dd>
+          <dt class="text-slate-500">Last poll</dt>
+          <dd class="font-mono text-[10px] text-slate-400">
+            {notifyState.state.lastPolledAt
+              ? new Date(notifyState.state.lastPolledAt).toLocaleString()
+              : 'never'}
+          </dd>
+          <dt class="text-slate-500">Unread counts</dt>
+          <dd class="truncate font-mono text-[10px] text-slate-400" title={JSON.stringify(notifyState.state.counts)}>
+            {JSON.stringify(notifyState.state.counts)}
+          </dd>
+          <dt class="text-slate-500">Notify errors</dt>
+          <dd class="truncate font-mono text-[10px] text-slate-400" title={JSON.stringify(notifyState.state.lastErrors ?? {})}>
+            {Object.keys(notifyState.state.lastErrors ?? {}).length === 0
+              ? 'none'
+              : JSON.stringify(notifyState.state.lastErrors)}
+          </dd>
           <dt class="text-slate-500">User-Agent</dt>
           <dd class="truncate font-mono text-[10px] text-slate-400" title={userAgent}>
             {userAgent}

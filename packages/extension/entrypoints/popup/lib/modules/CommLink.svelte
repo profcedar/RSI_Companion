@@ -2,6 +2,7 @@
   import { sendRsiMessage, type Rsi } from '@rsi-companion/shared';
   import {
     AlertTriangle,
+    CheckCheck,
     Filter,
     Loader2,
     MessageSquare,
@@ -27,6 +28,8 @@
   // session-scoped and carrying it across popup opens would surprise the user
   // with a stale result set + empty hits on re-open.
   let text = $state('');
+  let readThisSession = $state(new Set<string>());
+  let unreadIds = $state<Set<string> | null>(null);
 
   /** Svelte action: fully load + decode the image on a SINGLE `<img>`
    *  element, kept hidden under a skeleton until decode resolves.
@@ -172,17 +175,42 @@
     filterOpen = true;
   }
 
-  // Snapshot the unread count BEFORE markSeen clears it. The badge on the
-  // sidebar goes to 0 the moment the user opens the module, but the user still
-  // wants to know *which* articles are the new ones. The list is newest-first,
-  // so we tag the top N cards with a subtle "NEW" ribbon for this session.
-  // Only meaningful when no filter is applied — filtered views don't map to
-  // what the notify poll saw as "unread".
+  // Snapshot the unread count at module open. The list is newest-first, so we
+  // tag the top N cards with a subtle "NEW" ribbon for this session. Only
+  // meaningful when no filter is applied — filtered views don't map to what the
+  // notify poll saw as "unread".
   const unreadAtOpen = notifyState.state.counts['comm-link'];
   const showNewRibbon = $derived(!hasActiveFilter);
 
+  async function loadUnreadIds() {
+    try {
+      const res = await sendRsiMessage({ type: 'notify.unreadIds', module: 'comm-link' });
+      unreadIds = new Set(res.ids);
+    } catch {
+      unreadIds = null;
+    }
+  }
+
+  function markArticleSeen(a: Article) {
+    if (!readThisSession.has(a.href)) {
+      readThisSession = new Set([...readThisSession, a.href]);
+    }
+    if (unreadIds?.has(a.href)) {
+      const next = new Set(unreadIds);
+      next.delete(a.href);
+      unreadIds = next;
+    }
+    void notifyState.markItemSeen('comm-link', a.href);
+  }
+
+  function markAllCommLinkSeen() {
+    readThisSession = new Set([...readThisSession, ...list.items.map((a) => a.href)]);
+    unreadIds = new Set();
+    void notifyState.markSeen('comm-link');
+  }
+
   void list.loadPage(1);
-  notifyState.markSeen('comm-link');
+  void loadUnreadIds();
 </script>
 
 <section class="flex h-full flex-col overflow-hidden">
@@ -193,6 +221,17 @@
       {/if}
     {/snippet}
     {#snippet controls()}
+      {#if notifyState.state.counts['comm-link'] > 0}
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          onclick={markAllCommLinkSeen}
+          title="Mark Comm-Link as read"
+          aria-label="Mark Comm-Link as read"
+        >
+          <CheckCheck class="size-3.5" />
+        </button>
+      {/if}
       <button
         type="button"
         class="flex items-center gap-1 rounded-md px-2 py-1 text-xs transition hover:bg-slate-800 hover:text-slate-100
@@ -335,7 +374,9 @@
     {:else}
       <ul class="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 4xl:grid-cols-7">
         {#each list.items as a, i (a.href)}
-          {@const isNew = showNewRibbon && i < unreadAtOpen}
+          {@const isNew = showNewRibbon &&
+            (unreadIds ? unreadIds.has(a.href) : i < unreadAtOpen) &&
+            !readThisSession.has(a.href)}
           <li class="virt-item-lg">
             <a
               href={a.url}
@@ -343,6 +384,10 @@
               rel="noopener noreferrer"
               class="group block overflow-hidden rounded-md bg-slate-900/70 ring-1 ring-slate-800 transition hover:ring-sky-600
                 {isNew ? 'ring-sky-500/60' : ''}"
+              onclick={() => markArticleSeen(a)}
+              onauxclick={(e) => {
+                if (e.button === 1) markArticleSeen(a);
+              }}
             >
               {#if a.image}
                 <!-- The skeleton sits ABOVE the <img> as a positioned

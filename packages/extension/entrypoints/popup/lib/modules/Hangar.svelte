@@ -614,7 +614,7 @@
   {/if}
 
   <div class="flex-1 overflow-y-auto p-3">
-    {#if authState.signedIn === false || signedIn === false}
+    {#if authState.signedIn === false || (authState.signedIn !== true && signedIn === false)}
       <SignInPrompt label="Hangar" />
     {:else if authState.signedIn === null}
       <div class="flex h-full items-center justify-center text-slate-500">

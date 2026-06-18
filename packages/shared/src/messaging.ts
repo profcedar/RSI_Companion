@@ -566,6 +566,7 @@ export interface SpectrumBookmarkRemoveResponsePayload {
 export interface SpectrumThreadDetailRequest {
   type: 'spectrum.threadDetail';
   slug: string;
+  channelId?: number;
   /** 'votes' (default — matches the Spectrum desktop default) or
    *  'time_created' for chronological. */
   sort?: 'votes' | 'time_created';
@@ -1149,6 +1150,7 @@ export interface SettingsSessionStatusResponsePayload {
   signedIn: boolean;
   handle: string | null;
   rsiTokenPresent: boolean;
+  safariSessionPresent: boolean;
   csrfTokenPresent: boolean;
   ccuSessionPrimed: boolean;
 }
@@ -1252,6 +1254,21 @@ export interface NotifyMarkSeenRequest {
 }
 export type NotifyMarkSeenResponse = NotifyState;
 
+export interface NotifyMarkItemSeenRequest {
+  type: 'notify.markItemSeen';
+  module: NotifyModule;
+  id: string;
+}
+export type NotifyMarkItemSeenResponse = NotifyState;
+
+export interface NotifyUnreadIdsRequest {
+  type: 'notify.unreadIds';
+  module: NotifyModule;
+}
+export interface NotifyUnreadIdsResponse {
+  ids: string[];
+}
+
 export interface NotifyPollRequest {
   type: 'notify.poll';
 }
@@ -1339,6 +1356,8 @@ export type RsiMessage =
   | StatusSummaryRequest
   | NotifyStateRequest
   | NotifyMarkSeenRequest
+  | NotifyMarkItemSeenRequest
+  | NotifyUnreadIdsRequest
   | NotifyPollRequest;
 
 // Flat per-type mapper. Avoids deep conditional nesting that becomes unreadable
@@ -1425,6 +1444,8 @@ interface ResponseMap {
   'status.summary': StatusSummaryResponsePayload;
   'notify.state': NotifyStateResponse;
   'notify.markSeen': NotifyMarkSeenResponse;
+  'notify.markItemSeen': NotifyMarkItemSeenResponse;
+  'notify.unreadIds': NotifyUnreadIdsResponse;
   'notify.poll': NotifyPollResponse;
 }
 

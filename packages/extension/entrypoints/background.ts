@@ -252,6 +252,7 @@ const TTL = {
   // wipes these synchronously; a manual refresh on the module forces a
   // fresh fetch even before the TTL.
   identity: ACCOUNT_TTL,
+  safariIdentity: 12 * HOUR,
   dashboard: ACCOUNT_TTL,
   spectrum: ACCOUNT_TTL, // DM lobbies + highlighted threads (the counts are LIVE)
   ships: ACCOUNT_TTL,
@@ -310,6 +311,8 @@ const TTL = {
   // and we'd rather pay the cost once a month than nag the server repeatedly.
   galactapediaIndex: EVERGREEN_TTL,
 };
+
+type IdentityCacheValue = { identity: Rsi.RsiIdentity | null; fetchedAt: number };
 
 interface CacheEntry<T> {
   value: T;
@@ -589,6 +592,463 @@ async function cacheGetWithStale<T>(
   return { value: entry.value, isStale: entry.expiresAt < Date.now() };
 }
 
+type TabIdentityProbeResult = {
+  signedIn?: boolean;
+  tokenPresent?: boolean;
+  status?: number;
+  identity?: Rsi.RsiIdentity | null;
+};
+
+type TabContactsProbeResult = {
+  signedIn?: boolean;
+  status?: number;
+  bundle?: Rsi.ContactsBundle;
+};
+
+const SAFARI_IDENTITY_KEY = 'auth:safariIdentity';
+
+async function readPersistedSafariIdentity(): Promise<IdentityCacheValue | null> {
+  return cacheGet<IdentityCacheValue>(SAFARI_IDENTITY_KEY);
+}
+
+async function rememberSafariIdentity(identity: Rsi.RsiIdentity): Promise<IdentityCacheValue> {
+  const value = { identity, fetchedAt: Date.now() };
+  await cacheSet(SAFARI_IDENTITY_KEY, value, TTL.safariIdentity);
+  return value;
+}
+
+async function clearPersistedSafariIdentity(): Promise<void> {
+  await chrome.storage.local.remove(CACHE_PREFIX + SAFARI_IDENTITY_KEY);
+}
+
+async function hasPersistedSafariIdentity(): Promise<boolean> {
+  const value = await readPersistedSafariIdentity();
+  return value?.identity !== null && value?.identity !== undefined;
+}
+
+async function safariSignedInWhenTokenUnavailable(): Promise<boolean> {
+  return (await Rsi.readRsiToken()) !== null || (await hasPersistedSafariIdentity());
+}
+
+async function executeTabIdentityProbe(tabId: number): Promise<TabIdentityProbeResult | null> {
+  const probe = async () => {
+    const cookie = document.cookie.split('; ').find((part) => part.startsWith('Rsi-Token='));
+    const token = cookie ? decodeURIComponent(cookie.slice('Rsi-Token='.length)) : null;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+    if (token) {
+      headers['x-rsi-token'] = token;
+      headers['x-tavern-id'] = token;
+    }
+
+    const response = await fetch('/api/spectrum/auth/identify', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({}),
+    });
+
+    if (response.status === 401 || response.status === 403 || !response.ok) {
+      return { signedIn: false, tokenPresent: token !== null, status: response.status };
+    }
+
+    const raw = await response.json();
+    const member = raw?.success === 1 ? raw?.data?.member : null;
+    return {
+      signedIn: Boolean(member?.nickname),
+      tokenPresent: token !== null,
+      status: response.status,
+      identity: member?.nickname
+        ? {
+            id: typeof member.id === 'number' ? member.id : null,
+            handle: String(member.nickname),
+            displayName: String(member.displayname || member.nickname),
+            avatarUrl: typeof member.avatar === 'string' ? member.avatar : null,
+          }
+        : null,
+    };
+  };
+
+  if (chrome.scripting?.executeScript) {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: probe,
+    });
+    return (result?.result as TabIdentityProbeResult | undefined) ?? null;
+  }
+
+  const tabsApi = chrome.tabs as typeof chrome.tabs & {
+    executeScript?: (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void;
+  };
+
+  if (!tabsApi.executeScript) {
+    return null;
+  }
+
+  const legacyProbe = () => {
+    const cookie = document.cookie.split('; ').find((part) => part.startsWith('Rsi-Token='));
+    const token = cookie ? decodeURIComponent(cookie.slice('Rsi-Token='.length)) : null;
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/spectrum/auth/identify', false);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+
+    if (token) {
+      xhr.setRequestHeader('x-rsi-token', token);
+      xhr.setRequestHeader('x-tavern-id', token);
+    }
+
+    try {
+      xhr.send(JSON.stringify({}));
+    } catch {
+      return { signedIn: false, tokenPresent: token !== null, status: 0 };
+    }
+
+    if (xhr.status === 401 || xhr.status === 403 || xhr.status < 200 || xhr.status >= 300) {
+      return { signedIn: false, tokenPresent: token !== null, status: xhr.status };
+    }
+
+    const raw = JSON.parse(xhr.responseText);
+    const member = raw?.success === 1 ? raw?.data?.member : null;
+    return {
+      signedIn: Boolean(member?.nickname),
+      tokenPresent: token !== null,
+      status: xhr.status,
+      identity: member?.nickname
+        ? {
+            id: typeof member.id === 'number' ? member.id : null,
+            handle: String(member.nickname),
+            displayName: String(member.displayname || member.nickname),
+            avatarUrl: typeof member.avatar === 'string' ? member.avatar : null,
+          }
+        : null,
+    };
+  };
+
+  const code = `(${legacyProbe.toString()})()`;
+  const result = await new Promise<unknown[]>((resolve, reject) => {
+    const maybePromise = (tabsApi.executeScript as unknown as (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void)(tabId, { code }, (results) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(results ?? []);
+    });
+
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise.then(resolve, reject);
+    }
+  });
+
+  return (result[0] as TabIdentityProbeResult | undefined) ?? null;
+}
+
+async function identifyFromOpenRsiTab(): Promise<Rsi.RsiIdentity | null> {
+  if (!chrome.tabs?.query) {
+    log.debug('auth', 'tab identity fallback unavailable: tabs API missing');
+    return null;
+  }
+
+  let tabs: chrome.tabs.Tab[] = [];
+  try {
+    tabs = await chrome.tabs.query({ url: '*://*.robertsspaceindustries.com/*' });
+  } catch (e) {
+    log.warn('auth', 'tab identity fallback tabs.query failed', e);
+    return null;
+  }
+
+  for (const tab of tabs) {
+    if (tab.id === undefined) continue;
+    try {
+      const payload = await executeTabIdentityProbe(tab.id);
+
+      if (payload?.signedIn && payload.identity) {
+        log.info('auth', `validated RSI session from open tab ${tab.id}`);
+        await rememberSafariIdentity(payload.identity);
+        return payload.identity;
+      }
+
+      if (payload?.signedIn === false && payload.status !== 0) {
+        await clearPersistedSafariIdentity();
+      }
+
+      log.debug(
+        'auth',
+        `tab ${tab.id} identity fallback found no session (status=${payload?.status ?? 'unknown'}, token=${payload?.tokenPresent ?? false})`,
+      );
+    } catch (e) {
+      log.debug('auth', `tab identity fallback failed on tab ${tab.id}`, e);
+    }
+  }
+
+  return null;
+}
+
+async function executeTabContactsProbe(tabId: number): Promise<TabContactsProbeResult | null> {
+  const probe = () => {
+    const pickCounterparty = (
+      request: {
+        member?: { id?: number; nickname?: string; displayname?: string | null; avatar?: string | null } | null;
+        members?: Array<{ id?: number; nickname?: string; displayname?: string | null; avatar?: string | null }> | null;
+      },
+      myId: number,
+    ) => {
+      if (request.member?.nickname) return request.member;
+      for (const member of request.members ?? []) {
+        if (member.nickname && (member.id ?? 0) !== myId) return member;
+      }
+      return null;
+    };
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/spectrum/auth/identify', false);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+
+    try {
+      xhr.send(JSON.stringify({}));
+    } catch {
+      return { signedIn: false, status: 0 };
+    }
+
+    if (xhr.status === 401 || xhr.status === 403 || xhr.status < 200 || xhr.status >= 300) {
+      return { signedIn: false, status: xhr.status };
+    }
+
+    const raw = JSON.parse(xhr.responseText);
+    const data = raw?.success === 1 ? raw?.data : null;
+    const myId = Number(data?.member?.id ?? 0);
+    const friends = Array.isArray(data?.friends)
+      ? data.friends
+      : Object.values(data?.friends ?? {});
+    const requests = Array.isArray(data?.friend_requests)
+      ? data.friend_requests
+      : Object.values(data?.friend_requests ?? {});
+
+    const contacts = friends
+      .filter((friend: { nickname?: string }) => friend?.nickname)
+      .map((friend: { nickname: string; displayname?: string | null; avatar?: string | null }) => ({
+        nickname: String(friend.nickname),
+        displayname: friend.displayname ?? '',
+        avatar: friend.avatar ?? '',
+      }))
+      .sort((a: { nickname: string; displayname: string }, b: { nickname: string; displayname: string }) =>
+        (a.displayname || a.nickname).localeCompare(b.displayname || b.nickname),
+      );
+
+    const incoming: Array<{ id: number; direction: 'in'; nickname: string; displayname: string; avatar: string }> = [];
+    const outgoing: Array<{ id: number; direction: 'out'; nickname: string; displayname: string; avatar: string }> = [];
+    for (const request of requests as Array<{
+      id?: number | string;
+      type?: string;
+      requesting_member_id?: number | string | null;
+      member?: { id?: number; nickname?: string; displayname?: string | null; avatar?: string | null } | null;
+      members?: Array<{ id?: number; nickname?: string; displayname?: string | null; avatar?: string | null }> | null;
+    }>) {
+      const member = pickCounterparty(request, myId);
+      if (!member?.nickname) continue;
+      const requesterId = Number(request.requesting_member_id ?? 0);
+      const direction: 'in' | 'out' =
+        requesterId !== 0 ? (requesterId === myId ? 'out' : 'in') : request.type === 'out' ? 'out' : 'in';
+      const base = {
+        id: Number(request.id ?? 0),
+        nickname: String(member.nickname),
+        displayname: member.displayname ?? '',
+        avatar: member.avatar ?? '',
+      };
+      if (direction === 'out') outgoing.push({ ...base, direction: 'out' });
+      else incoming.push({ ...base, direction: 'in' });
+    }
+
+    return {
+      signedIn: Boolean(data?.member?.nickname),
+      status: xhr.status,
+      bundle: { contacts, incoming, outgoing },
+    };
+  };
+
+  if (chrome.scripting?.executeScript) {
+    const [result] = await chrome.scripting.executeScript({ target: { tabId }, func: probe });
+    return (result?.result as TabContactsProbeResult | undefined) ?? null;
+  }
+
+  const tabsApi = chrome.tabs as typeof chrome.tabs & {
+    executeScript?: (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void;
+  };
+  if (!tabsApi.executeScript) return null;
+
+  const code = `(${probe.toString()})()`;
+  const result = await new Promise<unknown[]>((resolve, reject) => {
+    const maybePromise = (tabsApi.executeScript as unknown as (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void)(tabId, { code }, (results) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(results ?? []);
+    });
+
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise.then(resolve, reject);
+    }
+  });
+  return (result[0] as TabContactsProbeResult | undefined) ?? null;
+}
+
+async function contactsFromOpenRsiTab(): Promise<Rsi.ContactsBundle | null> {
+  if (!chrome.tabs?.query) return null;
+
+  let tabs: chrome.tabs.Tab[] = [];
+  try {
+    tabs = await chrome.tabs.query({ url: '*://*.robertsspaceindustries.com/*' });
+  } catch (e) {
+    log.warn('contacts', 'tab contacts fallback tabs.query failed', e);
+    return null;
+  }
+
+  for (const tab of tabs) {
+    if (tab.id === undefined) continue;
+    try {
+      const payload = await executeTabContactsProbe(tab.id);
+      if (payload?.signedIn && payload.bundle) {
+        log.info('contacts', `validated contact list from open tab ${tab.id}`);
+        return payload.bundle;
+      }
+    } catch (e) {
+      log.debug('contacts', `tab contacts fallback failed on tab ${tab.id}`, e);
+    }
+  }
+
+  return null;
+}
+
+async function executeTabSpectrumIdsProbe(tabId: number): Promise<string[] | null> {
+  const probe = () => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/spectrum/auth/identify', false);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+
+    try {
+      xhr.send(JSON.stringify({}));
+    } catch {
+      return null;
+    }
+
+    if (xhr.status === 401 || xhr.status === 403 || xhr.status < 200 || xhr.status >= 300) {
+      return null;
+    }
+
+    const raw = JSON.parse(xhr.responseText);
+    const data = raw?.success === 1 ? raw?.data : null;
+    if (!data?.member?.nickname) return null;
+
+    const out: string[] = [];
+    const lobbies = Array.isArray(data.private_lobbies)
+      ? data.private_lobbies
+      : Object.values(data.private_lobbies ?? {});
+    for (const lobby of lobbies as Array<{
+      id?: number | string;
+      new_messages?: number | string;
+      last_message?: { time_modified?: number | string; time_created?: number | string } | null;
+      time_modified?: number | string;
+    }>) {
+      if (Number(lobby.new_messages ?? 0) <= 0) continue;
+      const ts = Number(
+        lobby.last_message?.time_modified ??
+          lobby.last_message?.time_created ??
+          lobby.time_modified ??
+          0,
+      );
+      out.push(`dm-${lobby.id ?? ''}-${ts}`);
+    }
+
+    const notifications = Array.isArray(data.notifications)
+      ? data.notifications
+      : Object.values(data.notifications ?? {});
+    for (const notification of notifications as Array<{
+      id?: number | string;
+      type?: string;
+      unread?: boolean | number | string;
+    }>) {
+      const unread =
+        notification.unread === true ||
+        notification.unread === 1 ||
+        notification.unread === '1';
+      if (!unread) continue;
+      if (notification.type === 'private-new-message') continue;
+      out.push(`notif-${notification.id ?? ''}`);
+    }
+
+    return out;
+  };
+
+  if (chrome.scripting?.executeScript) {
+    const [result] = await chrome.scripting.executeScript({ target: { tabId }, func: probe });
+    return (result?.result as string[] | null | undefined) ?? null;
+  }
+
+  const tabsApi = chrome.tabs as typeof chrome.tabs & {
+    executeScript?: (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void;
+  };
+  if (!tabsApi.executeScript) return null;
+
+  const code = `(${probe.toString()})()`;
+  const result = await new Promise<unknown[]>((resolve, reject) => {
+    const maybePromise = (tabsApi.executeScript as unknown as (
+      tabId: number,
+      details: { code: string },
+      callback?: (results?: unknown[]) => void,
+    ) => Promise<unknown[]> | void)(tabId, { code }, (results) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(results ?? []);
+    });
+
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise.then(resolve, reject);
+    }
+  });
+  return (result[0] as string[] | null | undefined) ?? null;
+}
+
+async function collectSpectrumIdsFromOpenRsiTab(): Promise<string[]> {
+  if (!chrome.tabs?.query) return [];
+  let tabs: chrome.tabs.Tab[] = [];
+  try {
+    tabs = await chrome.tabs.query({ url: '*://*.robertsspaceindustries.com/*' });
+  } catch (e) {
+    log.warn('notify', 'spectrum tab-count fallback tabs.query failed', e);
+    return [];
+  }
+
+  for (const tab of tabs) {
+    if (tab.id === undefined) continue;
+    try {
+      const ids = await executeTabSpectrumIdsProbe(tab.id);
+      if (ids) return ids;
+    } catch (e) {
+      log.debug('notify', `spectrum tab-count fallback failed on tab ${tab.id}`, e);
+    }
+  }
+  return [];
+}
+
 async function runCacheMigration(): Promise<void> {
   const versionKeys = Object.keys(CACHE_NAMESPACE_VERSIONS).map(
     (ns) => CACHE_NAMESPACE_VERSION_PREFIX + ns,
@@ -671,7 +1131,7 @@ async function pruneExpiredCacheEntries(): Promise<void> {
 async function handleIdentity(force: boolean) {
   const key = 'auth:identity';
   if (!force) {
-    const cached = await cacheGet<{ identity: Rsi.RsiIdentity | null; fetchedAt: number }>(key);
+    const cached = await cacheGet<IdentityCacheValue>(key);
     if (cached) {
       // Self-heal against cookie ↔ cache drift. The cookie listener
       // wipes this entry on sign-in / sign-out, but its
@@ -694,6 +1154,23 @@ async function handleIdentity(force: boolean) {
         if (tokenNow) {
           // Drift detected — fall through to a fresh fetch.
         } else {
+          const identity = await identifyFromOpenRsiTab();
+          if (identity) {
+            const saved = await rememberSafariIdentity(identity);
+            await cacheSet(key, saved, TTL.identity);
+            return { identity, signedIn: true, fetchedAt: saved.fetchedAt, fromCache: false };
+          }
+
+          const persisted = await readPersistedSafariIdentity();
+          if (persisted?.identity) {
+            return {
+              identity: persisted.identity,
+              signedIn: true,
+              fetchedAt: persisted.fetchedAt,
+              fromCache: true,
+            };
+          }
+
           return {
             identity: cached.identity,
             signedIn: false,
@@ -716,9 +1193,25 @@ async function handleIdentity(force: boolean) {
     // should also bypass the short in-memory identify memo in auth.ts — otherwise
     // a manual refresh within 15 s of the previous identify would silently serve
     // the stale payload.
-    const identity = await Rsi.identifyRsi({ forceFresh: force });
+    const identity =
+      (await Rsi.identifyRsi({ forceFresh: force })) ?? (await identifyFromOpenRsiTab());
     const fetchedAt = Date.now();
-    await cacheSet(key, { identity, fetchedAt }, TTL.identity);
+    if (identity) {
+      await rememberSafariIdentity(identity);
+      await cacheSet(key, { identity, fetchedAt }, TTL.identity);
+    } else {
+      const persisted = await readPersistedSafariIdentity();
+      if (persisted?.identity) {
+        await cacheSet(key, persisted, TTL.identity);
+        return {
+          identity: persisted.identity,
+          signedIn: true,
+          fetchedAt: persisted.fetchedAt,
+          fromCache: true,
+        };
+      }
+      await cacheSet(key, { identity, fetchedAt }, TTL.identity);
+    }
     return { identity, signedIn: identity !== null, fetchedAt, fromCache: false };
   });
 }
@@ -929,21 +1422,9 @@ async function handleHangarList(force: boolean) {
   // before the Hangar module ever ran. Independent cache keeps the
   // modules' lifecycles cleanly separated.
   const token = await Rsi.readRsiToken();
-  const signedIn = Boolean(token);
-
-  if (!signedIn) {
-    // No hangar without a session cookie — return empty payload so the
-    // UI can render its sign-in prompt.
-    return {
-      pledges: [] as Rsi.HangarPledge[],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
 
   const key = 'hangar:list';
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGetAuthDep<{
       pledges: Rsi.HangarPledge[];
       fetchedAt: number;
@@ -961,8 +1442,13 @@ async function handleHangarList(force: boolean) {
   try {
     const pledges = await Rsi.fetchHangarPledges();
     const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { pledges, fetchedAt }, TTL.hangar);
-    return { pledges, signedIn: true, fetchedAt, fromCache: false };
+    if (token) await cacheSetAuthDep(key, { pledges, fetchedAt }, TTL.hangar);
+    return {
+      pledges,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   } catch (e) {
     // If the cookie went stale mid-fetch, downgrade to "not signed in"
     // rather than failing the whole module — same defensive pattern
@@ -970,7 +1456,7 @@ async function handleHangarList(force: boolean) {
     if (e instanceof Rsi.RsiNotAuthenticatedError) {
       return {
         pledges: [] as Rsi.HangarPledge[],
-        signedIn: false,
+        signedIn: await safariSignedInWhenTokenUnavailable(),
         fetchedAt: Date.now(),
         fromCache: false,
       };
@@ -981,18 +1467,8 @@ async function handleHangarList(force: boolean) {
 
 async function handleContactsList(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      contacts: [],
-      incoming: [],
-      outgoing: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'contacts:list';
-  if (!force) {
+  if (token && !force) {
     // Schema-validated + auth-fingerprint-checked read. Defends against
     // BOTH the partial-shape crash we hit in 1.4.x (poll-side writer
     // initially seeded only `contacts`, missing `incoming`/`outgoing`)
@@ -1012,10 +1488,37 @@ async function handleContactsList(force: boolean) {
     }
   }
   return dedupe(key, async () => {
-    const bundle = await Rsi.fetchContactsBundle();
-    const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { ...bundle, fetchedAt }, TTL.contacts);
-    return { ...bundle, signedIn: true as const, fetchedAt, fromCache: false };
+    try {
+      let bundle = await Rsi.fetchContactsBundle();
+      if (
+        bundle.contacts.length === 0 &&
+        bundle.incoming.length === 0 &&
+        bundle.outgoing.length === 0 &&
+        (await hasPersistedSafariIdentity())
+      ) {
+        bundle = (await contactsFromOpenRsiTab()) ?? bundle;
+      }
+      const fetchedAt = Date.now();
+      if (token) await cacheSetAuthDep(key, { ...bundle, fetchedAt }, TTL.contacts);
+      return {
+        ...bundle,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fetchedAt,
+        fromCache: false,
+      };
+    } catch (e) {
+      if (e instanceof Rsi.RsiNotAuthenticatedError) {
+        return {
+          contacts: [],
+          incoming: [],
+          outgoing: [],
+          signedIn: await safariSignedInWhenTokenUnavailable(),
+          fetchedAt: Date.now(),
+          fromCache: false,
+        };
+      }
+      throw e;
+    }
   });
 }
 
@@ -1646,16 +2149,8 @@ async function handleContactsAction(
 
 async function handleOrgsList(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      orgs: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'orgs:list';
-  if (!force) {
+  if (token && !force) {
     // Auth-dependent cache: cacheGetAuthDep invalidates the entry on
     // read if the stored token fingerprint doesn't match the current
     // cookie. Defends against the sign-out → sign-in race where the
@@ -1667,10 +2162,22 @@ async function handleOrgsList(force: boolean) {
     }
   }
   return dedupe(key, async () => {
-    const orgs = await Rsi.fetchMyOrgs();
-    const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { orgs, fetchedAt }, TTL.orgs);
-    return { orgs, signedIn: true as const, fetchedAt, fromCache: false };
+    try {
+      const orgs = await Rsi.fetchMyOrgs();
+      const fetchedAt = Date.now();
+      if (token) await cacheSetAuthDep(key, { orgs, fetchedAt }, TTL.orgs);
+      return {
+        orgs,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fetchedAt,
+        fromCache: false,
+      };
+    } catch (e) {
+      if (e instanceof Rsi.RsiNotAuthenticatedError) {
+        return { orgs: [], signedIn: await safariSignedInWhenTokenUnavailable(), fetchedAt: Date.now(), fromCache: false };
+      }
+      throw e;
+    }
   });
 }
 
@@ -1683,18 +2190,27 @@ async function handleOrgsSection(
   force: boolean,
 ) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return { orgs: [], signedIn: false, fetchedAt: Date.now(), fromCache: false };
-  }
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGetAuthDep<{ orgs: Rsi.MyOrg[]; fetchedAt: number }>(key);
     if (cached) return { ...cached, signedIn: true, fromCache: true };
   }
   return dedupe(key, async () => {
-    const orgs = await fetcher();
-    const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { orgs, fetchedAt }, TTL.orgs);
-    return { orgs, signedIn: true as const, fetchedAt, fromCache: false };
+    try {
+      const orgs = await fetcher();
+      const fetchedAt = Date.now();
+      if (token) await cacheSetAuthDep(key, { orgs, fetchedAt }, TTL.orgs);
+      return {
+        orgs,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fetchedAt,
+        fromCache: false,
+      };
+    } catch (e) {
+      if (e instanceof Rsi.RsiNotAuthenticatedError) {
+        return { orgs: [], signedIn: await safariSignedInWhenTokenUnavailable(), fetchedAt: Date.now(), fromCache: false };
+      }
+      throw e;
+    }
   });
 }
 
@@ -1775,26 +2291,30 @@ async function handleOrgMembers(message: Extract<RsiMessage, { type: 'orgs.membe
 
 async function handleDashboardSummary(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      summary: null,
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'dashboard:summary';
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGetAuthDep<{ summary: Rsi.DashboardSummary | null; fetchedAt: number }>(key);
     if (cached) {
       return { ...cached, signedIn: true, fromCache: true };
     }
   }
   return dedupe(key, async () => {
-    const summary = await Rsi.fetchDashboardSummary();
-    const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { summary, fetchedAt }, TTL.dashboard);
-    return { summary, signedIn: true as const, fetchedAt, fromCache: false };
+    try {
+      const summary = await Rsi.fetchDashboardSummary();
+      const fetchedAt = Date.now();
+      if (token) await cacheSetAuthDep(key, { summary, fetchedAt }, TTL.dashboard);
+      return {
+        summary,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fetchedAt,
+        fromCache: false,
+      };
+    } catch (e) {
+      if (e instanceof Rsi.RsiNotAuthenticatedError) {
+        return { summary: null, signedIn: await safariSignedInWhenTokenUnavailable(), fetchedAt: Date.now(), fromCache: false };
+      }
+      throw e;
+    }
   });
 }
 
@@ -1816,18 +2336,8 @@ async function handlePatchNotes(page: number, force: boolean) {
 
 async function handleBuyBackList(page: number, force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      pledges: [],
-      hasNextPage: false,
-      page,
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = `buyback:list:${page}`;
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGetAuthDep<{
       pledges: Rsi.BuyBackPledge[];
       hasNextPage: boolean;
@@ -1839,16 +2349,34 @@ async function handleBuyBackList(page: number, force: boolean) {
     }
   }
   return dedupe(key, async () => {
-    const result = await Rsi.fetchBuyBackPage(page);
-    const fetchedAt = Date.now();
-    const payload = {
-      pledges: result.pledges,
-      hasNextPage: result.hasNextPage,
-      page: result.page,
-      fetchedAt,
-    };
-    await cacheSetAuthDep(key, payload, TTL.buyback);
-    return { ...payload, signedIn: true as const, fromCache: false };
+    try {
+      const result = await Rsi.fetchBuyBackPage(page);
+      const fetchedAt = Date.now();
+      const payload = {
+        pledges: result.pledges,
+        hasNextPage: result.hasNextPage,
+        page: result.page,
+        fetchedAt,
+      };
+      if (token) await cacheSetAuthDep(key, payload, TTL.buyback);
+      return {
+        ...payload,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fromCache: false,
+      };
+    } catch (e) {
+      if (e instanceof Rsi.RsiNotAuthenticatedError) {
+        return {
+          pledges: [],
+          hasNextPage: false,
+          page,
+          signedIn: await safariSignedInWhenTokenUnavailable(),
+          fetchedAt: Date.now(),
+          fromCache: false,
+        };
+      }
+      throw e;
+    }
   });
 }
 
@@ -1913,7 +2441,7 @@ async function handleSpectrumNotifications(force: boolean) {
   if (!token) {
     return {
       notifications: [],
-      signedIn: false,
+      signedIn: await safariSignedInWhenTokenUnavailable(),
       fetchedAt: Date.now(),
       fromCache: false,
     };
@@ -2908,6 +3436,7 @@ async function handleSettingsSessionStatus() {
     signedIn: identity?.signedIn ?? false,
     handle: identity?.identity?.handle ?? null,
     rsiTokenPresent: token !== null,
+    safariSessionPresent: await hasPersistedSafariIdentity(),
     csrfTokenPresent: Rsi.getCachedCsrfToken() !== null,
     ccuSessionPrimed: Rsi.isCcuSessionPrimed(),
   };
@@ -3033,7 +3562,7 @@ async function handleSpectrumLobbies(force: boolean) {
   if (!token) {
     return {
       lobbies: [],
-      signedIn: false,
+      signedIn: await safariSignedInWhenTokenUnavailable(),
       fetchedAt: Date.now(),
       fromCache: false,
     };
@@ -3067,19 +3596,15 @@ async function handleSpectrumMarkRead() {
 
 async function handleSpectrumThreads(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      threads: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'spectrum:threads';
   if (!force) {
     const cached = await cacheGetAuthDep<{ threads: Rsi.SpectrumThread[]; fetchedAt: number }>(key);
     if (cached) {
-      return { ...cached, signedIn: true, fromCache: true };
+      return {
+        ...cached,
+        signedIn: token !== null || (await hasPersistedSafariIdentity()),
+        fromCache: true,
+      };
     }
   }
   return dedupe(key, async () => {
@@ -3092,30 +3617,32 @@ async function handleSpectrumThreads(force: boolean) {
     const threads = await Rsi.fetchDevTrackerPosts();
     const fetchedAt = Date.now();
     await cacheSetAuthDep(key, { threads, fetchedAt }, TTL.spectrum);
-    return { threads, signedIn: true as const, fetchedAt, fromCache: false };
+    return {
+      threads,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
 async function handleSpectrumTrending(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      threads: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'spectrum:trending';
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGetAuthDep<{ threads: Rsi.SpectrumThread[]; fetchedAt: number }>(key);
     if (cached) return { ...cached, signedIn: true, fromCache: true };
   }
   return dedupe(key, async () => {
     const threads = await Rsi.fetchTrendingThreads(token);
     const fetchedAt = Date.now();
-    await cacheSetAuthDep(key, { threads, fetchedAt }, TTL.spectrum);
-    return { threads, signedIn: true as const, fetchedAt, fromCache: false };
+    if (token) await cacheSetAuthDep(key, { threads, fetchedAt }, TTL.spectrum);
+    return {
+      threads,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
@@ -3153,7 +3680,11 @@ async function handleSpectrumEmojis(message: { communityId?: number; force?: boo
 async function handleSpectrumSearch(message: { text: string; communityId?: number }) {
   const token = await Rsi.readRsiToken();
   if (!token) {
-    return { hits: [], signedIn: false, fetchedAt: Date.now() } as const;
+    return {
+      hits: [],
+      signedIn: await safariSignedInWhenTokenUnavailable(),
+      fetchedAt: Date.now(),
+    } as const;
   }
   // Search results aren't cached — every query is unique and the cost
   // is small, so the freshness/space trade-off favours always going to
@@ -3177,7 +3708,7 @@ async function handleSpectrumLobbyMessages(message: {
   if (!token) {
     return {
       messages: [],
-      signedIn: false,
+      signedIn: await safariSignedInWhenTokenUnavailable(),
       fetchedAt: Date.now(),
       fromCache: false,
     };
@@ -3209,35 +3740,36 @@ async function handleSpectrumLobbyMessages(message: {
 
 async function handleSpectrumThreadDetail(message: {
   slug: string;
+  channelId?: number;
   sort?: 'votes' | 'time_created';
   force?: boolean;
 }) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      thread: null,
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const sort = message.sort ?? 'votes';
-  const key = `spectrum:threadDetail:${message.slug}:${sort}`;
-  if (!message.force) {
+  const key = `spectrum:threadDetail:${message.channelId ?? 'unknown'}:${message.slug}:${sort}`;
+  if (token && !message.force) {
     const cached = await cacheGet<{ thread: Rsi.SpectrumThreadDetail | null; fetchedAt: number }>(
       key,
     );
     if (cached) return { ...cached, signedIn: true, fromCache: true };
   }
   return dedupe(key, async () => {
-    const thread = await Rsi.fetchSpectrumThreadDetail(token, message.slug, { sort });
+    const thread = await Rsi.fetchSpectrumThreadDetail(token, message.slug, {
+      sort,
+      channelId: message.channelId,
+    });
     const fetchedAt = Date.now();
     // 30-min TTL — same as forum threads. A user re-opening the same
     // thread within their session shouldn't re-pay; long enough that
     // typical popup tab-flipping is a hit, short enough that a real
     // refresh shows new replies.
-    await cacheSet(key, { thread, fetchedAt }, TTL.spectrum);
-    return { thread, signedIn: true as const, fetchedAt, fromCache: false };
+    if (token) await cacheSet(key, { thread, fetchedAt }, TTL.spectrum);
+    return {
+      thread,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
@@ -3246,7 +3778,7 @@ async function handleSpectrumBookmarks(force: boolean) {
   if (!token) {
     return {
       bookmarks: [],
-      signedIn: false,
+      signedIn: await safariSignedInWhenTokenUnavailable(),
       fetchedAt: Date.now(),
       fromCache: false,
     };
@@ -3462,16 +3994,8 @@ async function handleSpectrumNotifRemove(message: { notificationId: string }) {
 
 async function handleSpectrumCommunities(force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      communities: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = 'spectrum:communities';
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGet<{ communities: Rsi.SpectrumCommunity[]; fetchedAt: number }>(key);
     if (cached) return { ...cached, signedIn: true, fromCache: true };
   }
@@ -3480,24 +4004,20 @@ async function handleSpectrumCommunities(force: boolean) {
     const fetchedAt = Date.now();
     // Joined-org membership rarely changes between popup opens — same
     // 30-min TTL as the per-community forum structure.
-    await cacheSet(key, { communities, fetchedAt }, TTL.spectrum);
-    return { communities, signedIn: true as const, fetchedAt, fromCache: false };
+    if (token) await cacheSet(key, { communities, fetchedAt }, TTL.spectrum);
+    return {
+      communities,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
 async function handleSpectrumForumGroups(communityId: number, force: boolean) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      groups: [],
-      communityId,
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const key = `spectrum:forumGroups:${communityId}`;
-  if (!force) {
+  if (token && !force) {
     const cached = await cacheGet<{ groups: Rsi.SpectrumForumGroup[]; fetchedAt: number }>(key);
     if (cached) return { ...cached, communityId, signedIn: true, fromCache: true };
   }
@@ -3509,8 +4029,14 @@ async function handleSpectrumForumGroups(communityId: number, force: boolean) {
     // isn't in identify, which the popup surfaces inline.
     const groups = await Rsi.fetchSpectrumForumGroups(communityId);
     const fetchedAt = Date.now();
-    await cacheSet(key, { groups, fetchedAt }, TTL.spectrum);
-    return { groups, communityId, signedIn: true as const, fetchedAt, fromCache: false };
+    if (token) await cacheSet(key, { groups, fetchedAt }, TTL.spectrum);
+    return {
+      groups,
+      communityId,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
@@ -3521,17 +4047,9 @@ async function handleSpectrumForumThreads(message: {
   force?: boolean;
 }) {
   const token = await Rsi.readRsiToken();
-  if (!token) {
-    return {
-      threads: [],
-      signedIn: false,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    };
-  }
   const sort = message.sort ?? 'hot';
   const key = `spectrum:forumThreads:${message.communityId}:${message.channelId}:${sort}`;
-  if (!message.force) {
+  if (token && !message.force) {
     const cached = await cacheGet<{ threads: Rsi.SpectrumThread[]; fetchedAt: number }>(key);
     if (cached) return { ...cached, signedIn: true, fromCache: true };
   }
@@ -3568,8 +4086,13 @@ async function handleSpectrumForumThreads(message: {
     }
     const threads = await Rsi.fetchSpectrumForumChannelThreads(token, channel, { sort });
     const fetchedAt = Date.now();
-    await cacheSet(key, { threads, fetchedAt }, TTL.spectrum);
-    return { threads, signedIn: true as const, fetchedAt, fromCache: false };
+    if (token) await cacheSet(key, { threads, fetchedAt }, TTL.spectrum);
+    return {
+      threads,
+      signedIn: token !== null || (await hasPersistedSafariIdentity()),
+      fetchedAt,
+      fromCache: false,
+    };
   });
 }
 
@@ -3625,8 +4148,21 @@ const NOTIFY_MIGRATION_KEY = 'notify:migration';
 // upgrade would mark every existing devpost as new (the seen set is
 // empty for a never-polled module, so every id arrives fresh) and
 // the user would see a 30+ count out of nowhere.
-const NOTIFY_MIGRATION_VERSION = 5;
+// v6: Safari bring-up exposed that the first-run baseline hides the
+// notification feature entirely for feeds the user expects to light up
+// immediately.
+// v7: the v6 first-run path still saved that current fingerprint as seen,
+// so the next poll erased the count. Initial-unread modules now stay unread
+// until an explicit markSeen action snapshots them.
+// v8-v11: local Safari test reset — clear existing seen fingerprints once so
+// the current Comm-Link/Spectrum/DevTracker items can be exercised as unread.
+const NOTIFY_MIGRATION_VERSION = 11;
 const MAX_SEEN_IDS = 5000;
+const COUNT_INITIAL_UNREAD = new Set<Notify.NotifyModule>([
+  'spectrum',
+  'comm-link',
+  'devtracker',
+]);
 
 type SeenFingerprint = { ids: string[] };
 
@@ -3906,6 +4442,20 @@ async function collectReleaseNoteIds(): Promise<string[]> {
   return RELEASE_NOTES.map((r) => r.version);
 }
 
+async function collectNotifyIdsForModule(module: Notify.NotifyModule): Promise<string[]> {
+  if (module === 'spectrum') {
+    const token = await Rsi.readRsiToken();
+    return token ? collectSpectrumIds(token) : collectSpectrumIdsFromOpenRsiTab();
+  }
+  if (module === 'comm-link') return collectCommLinkIds();
+  if (module === 'patch-notes') return collectPatchNotesIds();
+  if (module === 'roadmap') return Object.keys(await collectRoadmapSnapshot());
+  if (module === 'contacts') return collectContactsPendingIds();
+  if (module === 'release-notes') return collectReleaseNoteIds();
+  if (module === 'devtracker') return collectDevTrackerIds();
+  return [];
+}
+
 // Short keys (r/c/n) keep the persisted object compact — a few hundred cards
 // × release-id + category-id + name would blow past storage.local quota if
 // serialized with long field names.
@@ -3940,7 +4490,9 @@ async function roadmapSnapshotSet(snapshot: RoadmapSnapshotMap): Promise<void> {
 
 /**
  * Diff a current fingerprint against lastSeen.
- * First run (no lastSeen): initialize lastSeen = current, return 0 new.
+ * First run (no lastSeen): most background modules initialize silently to
+ * avoid noisy badges after install, while user-facing news/Spectrum feeds
+ * count the current fingerprint and keep it lit until the user opens them.
  * Subsequent runs: new = current \ lastSeen.
  */
 async function diffModule(
@@ -3950,6 +4502,7 @@ async function diffModule(
   const current = await fetcher();
   const seen = await seenGet(module);
   if (seen === null) {
+    if (COUNT_INITIAL_UNREAD.has(module)) return current.length;
     await seenSet(module, current);
     return 0;
   }
@@ -4103,7 +4656,8 @@ async function pollNotifications(scope: PollScope = 'all'): Promise<Notify.Notif
   return dedupe(`notify:poll:${scope}`, async () => {
     const prev = await notifyStateGet();
     const token = await Rsi.readRsiToken();
-    if (!token) {
+    const safariSignedIn = await hasPersistedSafariIdentity();
+    if (!token && !safariSignedIn) {
       // Signed-out path stays scope-agnostic: clear every badge. Otherwise a
       // slow-only tick after sign-out would leave fast-module counts stale.
       const next: Notify.NotifyState = {
@@ -4189,7 +4743,7 @@ async function pollNotifications(scope: PollScope = 'all'): Promise<Notify.Notif
       );
     };
 
-    run('spectrum', () => collectSpectrumIds(token));
+    run('spectrum', () => (token ? collectSpectrumIds(token) : collectSpectrumIdsFromOpenRsiTab()));
     run('comm-link', collectCommLinkIds);
     run('patch-notes', collectPatchNotesIds);
     run('roadmap', collectRoadmapIds);
@@ -4280,7 +4834,10 @@ async function handleNotifyMarkSeen(module: Notify.NotifyModule): Promise<Notify
   try {
     if (module === 'spectrum') {
       const token = await Rsi.readRsiToken();
-      if (token) await seenSet('spectrum', await collectSpectrumIds(token));
+      await seenSet(
+        'spectrum',
+        token ? await collectSpectrumIds(token) : await collectSpectrumIdsFromOpenRsiTab(),
+      );
     } else if (module === 'comm-link') {
       await seenSet('comm-link', await collectCommLinkIds());
     } else if (module === 'patch-notes') {
@@ -4312,6 +4869,45 @@ async function handleNotifyMarkSeen(module: Notify.NotifyModule): Promise<Notify
   const next: Notify.NotifyState = { ...prev, counts };
   await notifyStateSet(next);
   return next;
+}
+
+async function handleNotifyMarkItemSeen(
+  module: Notify.NotifyModule,
+  id: string,
+): Promise<Notify.NotifyState> {
+  const polls = [...inFlight.entries()]
+    .filter(([k]) => k.startsWith('notify:poll:'))
+    .map(([, p]) => p);
+  if (polls.length > 0) {
+    await Promise.allSettled(polls);
+  }
+
+  const prevSeen = await seenGet(module);
+  if (prevSeen?.has(id)) {
+    return notifyStateGet();
+  }
+
+  const nextSeen = new Set(prevSeen ?? []);
+  nextSeen.add(id);
+  await seenSet(module, nextSeen);
+
+  const prev = await notifyStateGet();
+  const counts: Notify.NotifyCounts = {
+    ...prev.counts,
+    [module]: Math.max(0, (prev.counts[module] ?? 0) - 1),
+  };
+  const next: Notify.NotifyState = { ...prev, counts };
+  await notifyStateSet(next);
+  return next;
+}
+
+async function handleNotifyUnreadIds(module: Notify.NotifyModule): Promise<{ ids: string[] }> {
+  const current = await collectNotifyIdsForModule(module);
+  const seen = await seenGet(module);
+  if (seen === null) {
+    return { ids: COUNT_INITIAL_UNREAD.has(module) ? current : [] };
+  }
+  return { ids: current.filter((id) => !seen.has(id)) };
 }
 
 async function ensurePollAlarms(): Promise<void> {
@@ -4359,9 +4955,10 @@ async function runNotifyMigration(): Promise<void> {
   const stored = (res[NOTIFY_MIGRATION_KEY] as { version?: number } | undefined)?.version ?? 0;
   if (stored >= NOTIFY_MIGRATION_VERSION) return;
 
-  // Clear every notify:seen:* key so the next poll treats current content as
-  // the baseline (init path in diffModule) and the user doesn't see a flood of
-  // false "new" items carried over from the buggy fingerprint.
+  // Clear every notify:seen:* key so the next poll applies the current
+  // first-run policy consistently. User-facing news/Spectrum feeds will
+  // surface the current fingerprint and leave it unread until markSeen;
+  // quieter background modules still baseline silently.
   const keys = await listStorageKeys();
   const stale = keys.filter((k) => k.startsWith(NOTIFY_SEEN_PREFIX));
   if (stale.length > 0) await chrome.storage.local.remove(stale);
@@ -4509,6 +5106,7 @@ async function handleMessage(message: RsiMessage): Promise<RsiMessageResult<RsiM
           ok: true,
           data: await handleSpectrumThreadDetail({
             slug: message.slug,
+            channelId: message.channelId,
             sort: message.sort,
             force: message.force ?? false,
           }),
@@ -4676,6 +5274,10 @@ async function handleMessage(message: RsiMessage): Promise<RsiMessageResult<RsiM
         return { ok: true, data: await notifyStateGet() };
       case 'notify.markSeen':
         return { ok: true, data: await handleNotifyMarkSeen(message.module) };
+      case 'notify.markItemSeen':
+        return { ok: true, data: await handleNotifyMarkItemSeen(message.module, message.id) };
+      case 'notify.unreadIds':
+        return { ok: true, data: await handleNotifyUnreadIds(message.module) };
       case 'notify.poll':
         return { ok: true, data: await pollNotifications() };
       default: {
@@ -4801,7 +5403,8 @@ export default defineBackground(() => {
   });
 
   chrome.cookies.onChanged.addListener((change) => {
-    if (change.cookie.name !== RSI_COOKIE_LIVE) return;
+    const cookie = change?.cookie;
+    if (!cookie || cookie.name !== RSI_COOKIE_LIVE) return;
     // Exact-match the RSI domain. Using `.includes()` would also fire for
     // any attacker-controlled hostname that happened to contain the string
     // (e.g. `evilrobertsspaceindustries.com` or `robertsspaceindustries.com.evil.tld`).
@@ -4809,7 +5412,7 @@ export default defineBackground(() => {
     // or `.robertsspaceindustries.com` for a cookie scoped to the apex +
     // subdomains, so we accept both of those shapes and anything that ends
     // in the dotted parent.
-    const domain = change.cookie.domain;
+    const domain = cookie.domain ?? '';
     const isRsiDomain =
       domain === 'robertsspaceindustries.com' ||
       domain === '.robertsspaceindustries.com' ||

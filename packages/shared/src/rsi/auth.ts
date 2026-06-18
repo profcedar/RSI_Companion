@@ -484,16 +484,17 @@ export async function readRsiToken(): Promise<string | null> {
 
 async function identifyFullUncached(): Promise<IdentifyData | null> {
   const token = await readRsiToken();
-  if (!token) return null;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+  if (token) {
+    headers['x-rsi-token'] = token;
+    headers['x-tavern-id'] = token;
+  }
 
   const response = await fetchWithTimeout(`${RSI_BASE_URL}/api/spectrum/auth/identify`, {
     method: 'POST',
     credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-rsi-token': token,
-      'x-tavern-id': token,
-    },
+    headers,
     body: JSON.stringify({}),
   });
   // Stale Rsi-Token cookie: server rejects with 401/403 — treat same as "no
